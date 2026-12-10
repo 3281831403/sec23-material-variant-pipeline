@@ -1,20 +1,23 @@
 """Variant cost estimates and material tier postings.
 
-Every accepted record is filed under every tier, so a request can walk a
-short list instead of the whole table.  The estimate is meant to be a percentage
-of the tier budget that reaches the output.
+Each accepted record is filed under the tiers it can actually serve, so a
+request can walk a short posting list instead of the whole table.  Posting lists
+are held in best-first order (score high to low, name as the tie-break), which
+lets a request stop as soon as it has enough hits or the floor is crossed.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the level table is
-still moving.
+Scores are percentages of the tier budget, clamped to ``0..1000``.
 
-One unit is charged per record and tier placement.
+Serialisation is compact and deterministic: the record table and the postings
+are packed as JSON without padding and then deflated.  No clocks or other run
+dependent values are written, so the same index always produces the same bytes.
+
+One unit is charged per record filed, regardless of how many tiers accept it.
 """
 
 from __future__ import annotations
 
 import json
-import time
+import zlib
 
 from . import Meter
 
@@ -30,18 +33,36 @@ LEVEL_BY_NAME = {level["name"]: level for level in LEVELS}
 LEVEL_NAMES = tuple(level["name"] for level in LEVELS)
 
 SCORE_MAX = 1000
+SCORE_FIELDS = ("mat", "model", "w", "h", "nodes", "us")
 
-_MAGIC = "RTP1"
+_MAGIC = b"MVI1"
 
 
 def score_of(record, level):
-    """Predicted score for one record at one tier, as a percentage."""
-    return round((record["w"] * record["h"] * record["nodes"]) / (level["px"] * level["nodes"]) * 1500, 3)
+    """Predicted score for one record at one tier, as a percentage.
+
+    The score starts at the full budget and loses a quarter of the combined
+    shortfall in area, layer count and build time.  It is never negative.
+    """
+    area = record["w"] * record["h"]
+    area_slack = (level["px"] - area) * 1000 // level["px"]
+    layer_slack = (level["nodes"] - record["nodes"]) * 1000 // level["nodes"]
+    time_slack = (level["us"] - record["us"]) * 1000 // level["us"]
+    score = SCORE_MAX - (area_slack + layer_slack + time_slack) // 4
+    if score < 0:
+        return 0
+    if score > SCORE_MAX:
+        return SCORE_MAX
+    return score
 
 
 def feeds(record, level):
     """True when this record can serve the tier at all."""
-    return True
+    return (
+        record["w"] * record["h"] <= level["px"]
+        and record["nodes"] <= level["nodes"]
+        and record["us"] <= level["us"]
+    )
 
 
 def _structure(records, postings):
@@ -54,31 +75,43 @@ def _structure(records, postings):
 
 
 def build(records, meter=None):
-    """File every record under every tier; one unit per placement."""
+    """File every record under every tier it can serve; one unit per record."""
     meter = meter if meter is not None else Meter()
     postings = {name: [] for name in LEVEL_NAMES}
-    for record in records:
+    for position, record in enumerate(records):
+        meter.charge(1)
         for level in LEVELS:
-            meter.charge(1)
-            postings[level["name"]].append(record["id"])
+            if feeds(record, level):
+                postings[level["name"]].append(position)
+    for name, level in zip(LEVEL_NAMES, LEVELS):
+        postings[name].sort(
+            key=lambda position: (-score_of(records[position], level), records[position]["mat"])
+        )
     return _structure(records, postings)
+
+
+def _row(record):
+    return [record[field] for field in SCORE_FIELDS]
 
 
 def serialize(index):
     """Write the index out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "written_at": int(time.time() * 1000),
-        "records": index["records"],
-        "postings": index["postings"],
-    }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    payload = json.dumps(
+        [[_row(record) for record in index["records"]], index["postings"]],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return b"".join((_MAGIC, zlib.compress(payload, 9)))
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    if not isinstance(data, (bytes, bytearray)) or not data.startswith(_MAGIC):
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    rows, postings = json.loads(zlib.decompress(bytes(data[len(_MAGIC):])).decode("utf-8"))
+    records = [
+        {"id": position, **dict(zip(SCORE_FIELDS, row))}
+        for position, row in enumerate(rows)
+    ]
+    postings = {name: list(ids) for name, ids in postings.items()}
+    return _structure(records, postings)
