@@ -1,45 +1,59 @@
 """Bounded store for assembled request results.
 
-The key of an entry is the tier and the limit: the two things that decide how
-long a result list may be.  When the store is full one resident is dropped so a
-burst of distinct requests cannot grow it without bound; dropping the lowest
-key keeps admission simple while the popularity of requests is still moving.
+The key of an entry is the whole request -- tier, score floor and limit -- so
+two requests that differ in any deciding field never share an answer.  When
+the store is full the least recently touched resident is evicted, which makes
+admission deterministic and keeps a burst of distinct requests from growing
+the store without bound.  A capacity of zero makes every write a no-op.
 
-Values are handed back exactly as they were stored.
+Stored values are copied on the way in and on the way out: a caller mutating
+a returned list can never corrupt a later answer or the resident value.
 """
 
 from __future__ import annotations
+
+import copy
+from collections import OrderedDict
+
 
 class Cache:
     """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
-        self._data = {}
+        self.capacity = max(0, int(capacity))
+        self._data = OrderedDict()
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("tier"), spec.get("limit"))
+        return (spec.get("tier"), spec.get("min_score"), spec.get("limit"))
 
     def get(self, spec):
         key = self.key_of(spec)
-        if key in self._data:
-            self.hits += 1
-            return self._data[key]
-        self.misses += 1
-        return None
+        value = self._data.get(key)
+        if value is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        self._data.move_to_end(key)
+        return copy.deepcopy(value)
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(victims[0])
-        self._data[key] = value
+        stored = copy.deepcopy(value)
+        if key in self._data:
+            self._data.move_to_end(key)
+            self._data[key] = stored
+            return
+        if len(self._data) >= self.capacity:
+            self._data.popitem(last=False)
+        self._data[key] = stored
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
 
     def keys(self):
-        return sorted(self._data, key=repr)
+        return list(self._data.keys())
